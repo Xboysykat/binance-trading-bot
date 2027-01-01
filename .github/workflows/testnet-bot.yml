@@ -1,6 +1,6 @@
 name: Binance testnet bot (single cycle)
 
-"on":
+on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
