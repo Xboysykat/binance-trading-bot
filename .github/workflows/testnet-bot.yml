@@ -9,10 +9,15 @@ concurrency:
   group: testnet-bot-cycle
   cancel-in-progress: false
 
+permissions:
+  contents: write
+
 jobs:
   run-once:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
 
     steps:
       - name: Check out repository
