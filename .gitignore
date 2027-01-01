@@ -1,0 +1,15 @@
+# Secrets and runtime files
+.env
+logs/
+state/
+*.tmp
+
+# Backtest kline cache (downloaded public data)
+.cache/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/

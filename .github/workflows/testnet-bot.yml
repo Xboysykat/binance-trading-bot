@@ -1,0 +1,91 @@
+name: Binance testnet bot (single cycle)
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: testnet-bot-cycle
+  cancel-in-progress: false
+
+jobs:
+  run-once:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore state from previous run
+        run: |
+          mkdir -p state
+          if git ls-remote --exit-code --heads origin bot-state >/dev/null 2>&1; then
+            git fetch --depth=1 origin bot-state
+            git show origin/bot-state:state/state.json > state/state.json 2>/dev/null || true
+          fi
+
+      - name: Run one bot cycle
+        env:
+          BINANCE_API_KEY: ${{ secrets.BINANCE_API_KEY }}
+          BINANCE_API_SECRET: ${{ secrets.BINANCE_API_SECRET }}
+          TESTNET_BASE_URL: ${{ secrets.BINANCE_BASE_URL }}
+          SIZING_BALANCE_USDT: ${{ secrets.SIZING_BALANCE_USDT }}
+          STRATEGY: ${{ secrets.STRATEGY }}
+          TIMEFRAME: ${{ secrets.TIMEFRAME }}
+          STATE_FILE: state/state.json
+          LOG_DIR: logs
+        run: python run_bot.py --once
+
+      - name: Save state for the next run
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f state/state.json ]; then
+            echo "No state file to save."
+            exit 0
+          fi
+          rm -rf state-repo
+          if git ls-remote --exit-code --heads origin bot-state >/dev/null 2>&1; then
+            git clone --branch bot-state --single-branch --depth 1 \
+              "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git" state-repo
+          else
+            mkdir -p state-repo
+            cd state-repo
+            git init
+            git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
+            cd ..
+          fi
+          mkdir -p state-repo/state
+          cp state/state.json state-repo/state/state.json
+          cd state-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add state/state.json
+          if git diff --cached --quiet; then
+            echo "No state changes."
+            exit 0
+          fi
+          git commit -m "Update bot state [skip ci]"
+          git push origin HEAD:bot-state
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-logs
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 7
