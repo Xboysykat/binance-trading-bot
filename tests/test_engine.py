@@ -94,6 +94,7 @@ class FakeClient:
         self.position = 0.0
         self.orders = []           # every order request
         self.protective = []       # open protective orders
+        self.by_cid = {}           # limit entry orders by client id
         self.leverage_calls = []
         self.margin_calls = []
         self.close_calls = []
@@ -138,17 +139,34 @@ class FakeClient:
         return self.position
 
     def open_orders(self, symbol):
-        return [
-            {"type": o["type"], "closePosition": o.get("closePosition", "false"), "clientOrderId": o["newClientOrderId"]}
-            for o in self.protective
-        ]
+        out = []
+        for o in self.protective:
+            item = {
+                "type": o["type"], "closePosition": o.get("closePosition", "false"),
+                "clientOrderId": o["newClientOrderId"], "reduceOnly": o.get("reduceOnly", "false"),
+            }
+            if "stopPrice" in o:
+                item["triggerPrice"] = o["stopPrice"]
+                item["stopPrice"] = o["stopPrice"]
+            if "price" in o:
+                item["price"] = o["price"]
+            out.append(item)
+        return out
 
     def open_algo_orders(self, symbol):
-        return [
-            {"algoId": o["orderId"], "clientOrderId": o["newClientOrderId"], "type": o["type"],
-             "closePosition": o.get("closePosition", "false")}
-            for o in self.protective
-        ]
+        out = []
+        for o in self.protective:
+            item = {
+                "algoId": o["orderId"], "clientOrderId": o["newClientOrderId"], "type": o["type"],
+                "closePosition": o.get("closePosition", "false"), "reduceOnly": o.get("reduceOnly", "false"),
+            }
+            if "stopPrice" in o:
+                item["triggerPrice"] = o["stopPrice"]
+                item["stopPrice"] = o["stopPrice"]
+            if "price" in o:
+                item["price"] = o["price"]
+            out.append(item)
+        return out
 
     def set_margin_type_isolated(self, symbol):
         self.margin_calls.append(symbol)
@@ -189,7 +207,41 @@ class FakeClient:
     def place_take_profit_market(self, symbol, side, stop_price, new_client_order_id, working_type="MARK_PRICE"):
         return self._protection(symbol, side, stop_price, new_client_order_id, "TAKE_PROFIT_MARKET", "TAKE")
 
+    def place_limit_order(self, symbol, side, quantity, price, new_client_order_id,
+                          post_only=False, reduce_only=False):
+        self._order_id += 1
+        if reduce_only:
+            self.protective.append({
+                "type": "LIMIT", "newClientOrderId": new_client_order_id, "side": side,
+                "price": price, "reduceOnly": "true", "quantity": quantity, "closePosition": "false",
+            })
+            self.orders.append({
+                "kind": "TAKE_LIMIT", "symbol": symbol, "side": side, "type": "LIMIT",
+                "price": price, "quantity": quantity, "reduceOnly": "true",
+                "client_id": new_client_order_id, "orderId": self._order_id,
+            })
+            return {"orderId": self._order_id, "status": "NEW", "price": price}
+        order = {
+            "orderId": self._order_id, "status": "NEW", "executedQty": "0", "avgPrice": "0",
+            "price": price, "quantity": quantity, "side": side, "type": "LIMIT",
+        }
+        self.by_cid[new_client_order_id] = order
+        self.orders.append({
+            "kind": "LIMIT_ENTRY", "symbol": symbol, "side": side, "type": "LIMIT",
+            "price": price, "quantity": quantity, "timeInForce": "GTX" if post_only else "GTC",
+            "client_id": new_client_order_id, "orderId": self._order_id,
+        })
+        return dict(order)
+
+    def cancel_order(self, symbol, client_order_id):
+        if client_order_id in self.by_cid:
+            self.by_cid[client_order_id]["status"] = "CANCELED"
+            return dict(self.by_cid[client_order_id])
+        raise BinanceAPIError("Order does not exist.", -2013, 400)
+
     def query_order(self, symbol, client_order_id):
+        if client_order_id in self.by_cid:
+            return dict(self.by_cid[client_order_id])
         for order in self.orders:
             if order["client_id"] == client_order_id:
                 return {"orderId": order["orderId"], "avgPrice": f"{self.mark:.4f}", "executedQty": order.get("quantity", "0"), "status": "FILLED"}

@@ -343,6 +343,12 @@ class TradingEngine:
             except Exception:
                 self.log.info("[STARTUP] Sizing balance in use: %.2f USDT.", override)
 
+        # Reconcile resting limit entries against the exchange BEFORE the foreign-position
+        # check below. A limit entry that filled between two --once cycles leaves a real
+        # position on the exchange; finalising it here records the open trade so the
+        # bot keeps managing it instead of refusing to start.
+        self._reconcile_pending_entries()
+
         # Refuse to start if the account already holds a position on a symbol we
         # trade that this bot did not open. Recovering or closing such a position
         # would mix the bot's accounting with someone else's trade, so the user
@@ -367,16 +373,8 @@ class TradingEngine:
 
     def _reconcile(self) -> None:
         """Make sure no position is left without exchange-side stop and take profit."""
-        pending = getattr(self.state, "pending_entries", None)
-        if pending:
-            # A resting limit entry from before the restart is re-checked from scratch;
-            # the leftover-order cleanup below cancels any live order.
-            self.log.warning(
-                "[RECONCILE] Dropping %d pending limit entr%s from the restored state.",
-                len(pending), "y" if len(pending) == 1 else "ies",
-            )
-            pending.clear()
-            self._save()
+        # Reconcile resting limit entries against the exchange instead of dropping them.
+        self._reconcile_pending_entries()
         for symbol in self.cfg.symbols:
             rules = self.rules[symbol]
             pos = self.client.position_amt(symbol)
@@ -449,6 +447,13 @@ class TradingEngine:
                     self.state.open_trades.pop(symbol, None)
                     self._save()
             elif orders:
+                if symbol in (self.state.pending_entries or {}):
+                    # A resting limit entry must keep its live order on the book.
+                    self.log.info(
+                        "[RECONCILE] %s has %d leftover order(s) but a pending limit entry is resting; leaving them.",
+                        symbol, len(orders),
+                    )
+                    continue
                 self.log.warning(
                     "[RECONCILE] %s has %d leftover order(s) and no position. Cancelling them.",
                     symbol, len(orders),
@@ -1429,37 +1434,64 @@ class TradingEngine:
         tp_cid = f"{prefix}-tp"
         sl_price_str = format_price(st.stop_price, rules.tick_size)
         tp_price_str = format_price(st.take_price, rules.tick_size)
+
+        # Adopt protection that already exists on the exchange (for example a
+        # position that filled between two cycles and was protected by hand)
+        # instead of placing duplicates.
+        existing_orders = list(self.client.open_orders(symbol)) + list(self.client.open_algo_orders(symbol))
+        has_sl, has_tp = _has_protection(existing_orders)
+        adopt_sl_id = None
+        adopt_tp_id = None
+        adopt_stop_price = None
+        adopt_take_price = None
+        for o in existing_orders:
+            otype = _order_type(o)
+            if otype == "STOP_MARKET" and str(o.get("closePosition", "")).lower() == "true":
+                if adopt_stop_price is None:
+                    adopt_stop_price = float(o.get("triggerPrice") or o.get("stopPrice") or 0)
+                if adopt_sl_id is None:
+                    adopt_sl_id = o.get("algoId") or o.get("orderId") or o.get("algoOrderId")
+            elif otype == "TAKE_PROFIT_MARKET" and str(o.get("closePosition", "")).lower() == "true":
+                if adopt_take_price is None:
+                    adopt_take_price = float(o.get("triggerPrice") or o.get("stopPrice") or 0)
+                if adopt_tp_id is None:
+                    adopt_tp_id = o.get("algoId") or o.get("orderId") or o.get("algoOrderId")
+            elif otype == "LIMIT" and str(o.get("reduceOnly", "")).lower() == "true":
+                if adopt_take_price is None:
+                    adopt_take_price = float(o.get("price") or 0)
+                if adopt_tp_id is None:
+                    adopt_tp_id = o.get("orderId") or o.get("algoId") or o.get("algoOrderId")
+
         errors = []
         sl_order = None
         tp_order = None
-        try:
-            sl_order = self.client.place_stop_market(symbol, exit_side, sl_price_str, sl_cid)
-        except BinanceRequestUnknown as exc:
-            errors.append(f"stop loss outcome unknown ({exc})")
-        except BinanceAPIError as exc:
-            errors.append(f"stop loss rejected ({exc})")
-        try:
-            if take_as_limit:
-                tp_order = self._retry_call(
-                    "reduce-only take",
-                    self.client.place_limit_order,
-                    symbol, exit_side, format_quantity(filled_qty, rules.step_size),
-                    tp_price_str, tp_cid, post_only=False, reduce_only=True,
-                )
-            else:
-                tp_order = self.client.place_take_profit_market(symbol, exit_side, tp_price_str, tp_cid)
-        except BinanceRequestUnknown as exc:
-            errors.append(f"take profit outcome unknown ({exc})")
-        except BinanceAPIError as exc:
-            errors.append(f"take profit rejected ({exc})")
+        if not has_sl:
+            try:
+                sl_order = self.client.place_stop_market(symbol, exit_side, sl_price_str, sl_cid)
+            except BinanceRequestUnknown as exc:
+                errors.append(f"stop loss outcome unknown ({exc})")
+            except BinanceAPIError as exc:
+                errors.append(f"stop loss rejected ({exc})")
+        if not has_tp:
+            try:
+                if take_as_limit:
+                    tp_order = self._retry_call(
+                        "reduce-only take",
+                        self.client.place_limit_order,
+                        symbol, exit_side, format_quantity(filled_qty, rules.step_size),
+                        tp_price_str, tp_cid, post_only=False, reduce_only=True,
+                    )
+                else:
+                    tp_order = self.client.place_take_profit_market(symbol, exit_side, tp_price_str, tp_cid)
+            except BinanceRequestUnknown as exc:
+                errors.append(f"take profit outcome unknown ({exc})")
+            except BinanceAPIError as exc:
+                errors.append(f"take profit rejected ({exc})")
 
         if errors:
-            open_cids = set()
-            try:
-                open_cids = {str(o.get("clientOrderId")) for o in self.client.open_orders(symbol)}
-            except Exception as exc:
-                errors.append(f"could not list open orders ({exc})")
-            if not (sl_cid in open_cids and tp_cid in open_cids):
+            orders_after = list(self.client.open_orders(symbol)) + list(self.client.open_algo_orders(symbol))
+            ok_sl, ok_tp = _has_protection(orders_after)
+            if not (ok_sl and ok_tp):
                 self.log.critical(
                     "[EMERGENCY] %s: position is NOT fully protected: %s. Closing at market now.",
                     symbol, "; ".join(errors),
@@ -1467,18 +1499,32 @@ class TradingEngine:
                 self._emergency_close(symbol, exit_side, format_quantity(filled_qty, rules.step_size))
                 return
 
-        sl_order_id = (sl_order or {}).get("orderId")
-        tp_order_id = (tp_order or {}).get("orderId")
+        if has_sl:
+            sl_order_id = adopt_sl_id
+            final_stop_price = adopt_stop_price if (adopt_stop_price and adopt_stop_price > 0) else st.stop_price
+        else:
+            sl_order_id = (sl_order or {}).get("algoId") or (sl_order or {}).get("orderId")
+            final_stop_price = st.stop_price
+        if has_tp:
+            tp_order_id = adopt_tp_id
+            final_take_price = adopt_take_price if (adopt_take_price and adopt_take_price > 0) else st.take_price
+        else:
+            tp_order_id = (tp_order or {}).get("algoId") or (tp_order or {}).get("orderId")
+            final_take_price = st.take_price
+
         take_fee_rate = maker_rate if take_as_limit else taker_rate
+        if final_stop_price != st.stop_price:
+            adopted_loss_per_unit = abs(st.entry_price - final_stop_price) + taker_rate * (st.entry_price + final_stop_price)
+            actual_risk = min(actual.risk_budget, filled_qty * adopted_loss_per_unit)
         expected_entry_fee = entry_fee_rate * filled_qty * st.entry_price
-        expected_take_fee = take_fee_rate * filled_qty * st.take_price
-        expected_stop_fee = taker_rate * filled_qty * st.stop_price
+        expected_take_fee = take_fee_rate * filled_qty * final_take_price
+        expected_stop_fee = taker_rate * filled_qty * final_stop_price
         self.state.open_trades[symbol] = {
             "direction": direction,
             "qty": filled_qty,
             "entry_price": st.entry_price,
-            "stop_price": st.stop_price,
-            "take_price": st.take_price,
+            "stop_price": final_stop_price,
+            "take_price": final_take_price,
             "leverage": leverage,
             "entry_time_ms": entry_time_ms,
             "entry_order_id": order.get("orderId"),
@@ -1492,7 +1538,7 @@ class TradingEngine:
             "expected_stop_fee_usdt": round(expected_stop_fee, 6),
             "risk_at_stop_usdt": round(actual_risk, 4),
             "atr": float(atr),
-            "stop_distance": float(st.stop_distance),
+            "stop_distance": float(abs(st.entry_price - final_stop_price)),
             "trail_best_price": float(st.entry_price),
         }
         self.state.trades_today += 1
@@ -1537,71 +1583,80 @@ class TradingEngine:
             expected_stop_fee_usdt=round(expected_stop_fee, 6),
         )
 
-    def _track_pending_entries(self, allow_fallback: bool = False) -> int:
-        """Follow resting limit entries. Returns how many became filled positions."""
+    def _reconcile_pending_entries(self) -> None:
+        """Reconcile resting limit entries against the exchange.
+
+        Unlike the runtime tracker, this never cancels a resting order and never
+        runs a market fallback. Filled or partially filled entries are finalised
+        (stop and take placed, or adopted if protection already exists); terminal
+        entries are dropped; open entries are kept in pending.
+        """
         pending_map = getattr(self.state, "pending_entries", None)
         if not pending_map:
-            return 0
-        filled_count = 0
-        maker_rate, taker_rate = self._fee_rates()
+            return
         for symbol in list(pending_map.keys()):
-            p = pending_map[symbol]
-            rules = self.rules.get(symbol) or self.client.symbol_rules(symbol)
-            self.rules[symbol] = rules
-            try:
-                order = self.client.query_order(symbol, p["entry_client_id"])
-            except BinanceAPIError as exc:
-                if exc.code == -2013:  # order does not exist: it never reached the book
-                    pending_map.pop(symbol, None)
-                    self._save()
-                    self.log.info(
-                        "[MISSED] %s limit entry %s not found on the exchange. No position and no fee.",
-                        symbol, p["entry_client_id"],
-                    )
-                else:
-                    self.log.warning("[LIMIT] %s: could not query entry order: %s", symbol, exc)
+            p = pending_map.get(symbol)
+            if not isinstance(p, dict):
+                pending_map.pop(symbol, None)
+                self._save()
                 continue
-            except Exception as exc:
-                self.log.warning("[LIMIT] %s: could not query entry order: %s", symbol, exc)
-                continue
+            self._finalize_pending_if_filled(symbol, p)
 
-            status = str(order.get("status", "")).upper()
-            executed_qty = float(order.get("executedQty") or 0)
-            if status == "PARTIALLY_FILLED" or (status in ("CANCELED",) and executed_qty > 0):
-                # Partial fill: cancel the rest, then finalise from the real filled quantity.
-                if status == "PARTIALLY_FILLED":
-                    try:
-                        self.client.cancel_order(symbol, p["entry_client_id"])
-                        self.log.info("[PARTIAL FILL] %s cancelled the unfilled remainder of the limit entry.", symbol)
-                    except Exception as exc:
-                        self.log.warning("[PARTIAL FILL] %s: could not cancel remainder: %s", symbol, exc)
-                    try:
-                        order = self.client.query_order(symbol, p["entry_client_id"])
-                    except Exception:
-                        pass
-                    status = str(order.get("status", "")).upper()
-                    executed_qty = float(order.get("executedQty") or 0) or executed_qty
-                if executed_qty > 0:
-                    filled_qty = executed_qty
-                    fill_price = float(order.get("avgPrice") or 0) or p["limit_price"]
-                    self.log.info(
-                        "[PARTIAL FILL] %s limit entry filled %.8g of %.8g at %.4f. Sizing stop/take on the real filled quantity.",
-                        symbol, filled_qty, p["qty"], fill_price,
-                    )
-                    pending_map.pop(symbol, None)
-                    self._finish_entry_after_fill(
-                        symbol, rules, p["direction"], order, filled_qty, fill_price,
-                        atr=p["atr"], atr_pct=p["atr_pct"], swing_pct=p["swing_pct"],
-                        leverage=p["leverage"], lev_reason=p.get("lev_reason", ""),
-                        volatility_pct=p.get("volatility_pct"), balance=p["balance_before"],
-                        risk_budget=p["risk_budget"], entry_fee_rate=p.get("entry_fee_rate", maker_rate),
-                        entry_time_ms=int(order.get("updateTime") or time.time() * 1000),
-                    )
-                    filled_count += 1
-                    continue
-            if status == "FILLED":
-                filled_qty = float(order.get("executedQty") or 0) or p["qty"]
+    def _finalize_pending_if_filled(self, symbol: str, p: dict) -> int:
+        """Finalise a pending entry when it has (partially) filled.
+
+        Returns 1 when a fill was finalised, -1 when the entry was dropped, and
+        0 when it is still open (or could not be queried).
+        """
+        rules = self.rules.get(symbol)
+        if rules is None:
+            try:
+                rules = self.client.symbol_rules(symbol)
+            except Exception:
+                rules = None
+        if rules is not None:
+            self.rules[symbol] = rules
+        pending_map = self.state.pending_entries
+        maker_rate, taker_rate = self._fee_rates()
+        try:
+            order = self.client.query_order(symbol, p["entry_client_id"])
+        except BinanceAPIError as exc:
+            if exc.code == -2013:  # order never reached the book
+                pending_map.pop(symbol, None)
+                self._save()
+                self.log.info(
+                    "[MISSED] %s limit entry %s not found on the exchange. No position and no fee.",
+                    symbol, p["entry_client_id"],
+                )
+                return -1
+            self.log.warning("[LIMIT] %s: could not query entry order: %s", symbol, exc)
+            return 0
+        except Exception as exc:
+            self.log.warning("[LIMIT] %s: could not query entry order: %s", symbol, exc)
+            return 0
+
+        status = str(order.get("status", "")).upper()
+        executed_qty = float(order.get("executedQty") or 0)
+        if status == "PARTIALLY_FILLED" or (status in ("CANCELED",) and executed_qty > 0):
+            if status == "PARTIALLY_FILLED":
+                try:
+                    self.client.cancel_order(symbol, p["entry_client_id"])
+                    self.log.info("[PARTIAL FILL] %s cancelled the unfilled remainder of the limit entry.", symbol)
+                except Exception as exc:
+                    self.log.warning("[PARTIAL FILL] %s: could not cancel remainder: %s", symbol, exc)
+                try:
+                    order = self.client.query_order(symbol, p["entry_client_id"])
+                except Exception:
+                    pass
+                status = str(order.get("status", "")).upper()
+                executed_qty = float(order.get("executedQty") or 0) or executed_qty
+            if executed_qty > 0:
+                filled_qty = executed_qty
                 fill_price = float(order.get("avgPrice") or 0) or p["limit_price"]
+                self.log.info(
+                    "[PARTIAL FILL] %s limit entry filled %.8g of %.8g at %.4f. Sizing stop/take on the real filled quantity.",
+                    symbol, filled_qty, p["qty"], fill_price,
+                )
                 pending_map.pop(symbol, None)
                 self._finish_entry_after_fill(
                     symbol, rules, p["direction"], order, filled_qty, fill_price,
@@ -1611,15 +1666,57 @@ class TradingEngine:
                     risk_budget=p["risk_budget"], entry_fee_rate=p.get("entry_fee_rate", maker_rate),
                     entry_time_ms=int(order.get("updateTime") or time.time() * 1000),
                 )
-                filled_count += 1
-                continue
-            if status in ("CANCELED", "EXPIRED", "REJECTED"):
+                return 1
+        if status == "FILLED":
+            filled_qty = float(order.get("executedQty") or 0) or p["qty"]
+            fill_price = float(order.get("avgPrice") or 0) or p["limit_price"]
+            pending_map.pop(symbol, None)
+            self._finish_entry_after_fill(
+                symbol, rules, p["direction"], order, filled_qty, fill_price,
+                atr=p["atr"], atr_pct=p["atr_pct"], swing_pct=p["swing_pct"],
+                leverage=p["leverage"], lev_reason=p.get("lev_reason", ""),
+                volatility_pct=p.get("volatility_pct"), balance=p["balance_before"],
+                risk_budget=p["risk_budget"], entry_fee_rate=p.get("entry_fee_rate", maker_rate),
+                entry_time_ms=int(order.get("updateTime") or time.time() * 1000),
+            )
+            return 1
+        if status in ("CANCELED", "EXPIRED", "REJECTED"):
+            pending_map.pop(symbol, None)
+            self._save()
+            self.log.info(
+                "[MISSED] %s limit entry ended with status %s. No position and no fee.",
+                symbol, status,
+            )
+            return -1
+
+        # Still open: keep it in pending and leave the live order on the book.
+        return 0
+
+    def _track_pending_entries(self, allow_fallback: bool = False) -> int:
+        """Follow resting limit entries. Returns how many became filled positions."""
+        pending_map = getattr(self.state, "pending_entries", None)
+        if not pending_map:
+            return 0
+        filled_count = 0
+        maker_rate, taker_rate = self._fee_rates()
+        for symbol in list(pending_map.keys()):
+            p = pending_map.get(symbol)
+            if not isinstance(p, dict):
                 pending_map.pop(symbol, None)
                 self._save()
-                self.log.info(
-                    "[MISSED] %s limit entry ended with status %s. No position and no fee.",
-                    symbol, status,
-                )
+                continue
+            rules = self.rules.get(symbol) or self.client.symbol_rules(symbol)
+            self.rules[symbol] = rules
+            result = self._finalize_pending_if_filled(symbol, p)
+            if result == 1:
+                filled_count += 1
+                continue
+            if result == -1:
+                continue
+            # Still pending: re-query for the bar-close handling below.
+            try:
+                order = self.client.query_order(symbol, p["entry_client_id"])
+            except Exception:
                 continue
 
             now_ms = int(time.time() * 1000)
