@@ -532,6 +532,9 @@ Testnet preflight:
 | `LIMIT_OFFSET_ATR` | `0.0` | Resting limit level = EMA20 -/+ this x ATR (preset: `0.5`). |
 | `LIMIT_PAD_ATR` | `0.0` | Backtest-only strict-fill penetration pad in ATR (queue proxy); live orders rest at the un-padded level. |
 | `TAKE_AS_LIMIT` | `false` | `true`: reduce-only LIMIT take (maker fee); `false`: `TAKE_PROFIT_MARKET` (old behaviour). |
+| `TRAIL_STOP_ENABLED` | `false` | Opt-in trailing stop on the live engine. Off by default; behaviour is unchanged when off. |
+| `TRAIL_TRIGGER_R` | `0.3` | Move the stop only after price has moved this many R in favor (live engine). |
+| `TRAIL_ATR_MULT` | `1.0` | Trail distance behind the best price, in ATR (live engine). |
 | `MAX_FEE_IN_R` | `0.0` | Volatility floor: skip when `(entry + stop fee) / stop%` exceeds this R cap (0 = off; preset `0.010`). No order is placed. |
 | `BLOCK_ENTRY_HOURS` | empty | Comma list of UTC entry-bar hours to skip (preset `0,20`). No order is placed. |
 | `ADX_PERIOD` | `14` | ADX length for `ema_adx` |

@@ -30,6 +30,9 @@ def make_config(tmp_path):
         max_consecutive_losses=3,
         max_drawdown_pct=10.0,
         stop_atr_multiplier=1.5,
+        trail_stop_enabled=False,
+        trail_trigger_r=0.3,
+        trail_atr_mult=1.0,
         strategy="ema_cross",
         htf_timeframe="4h",
         htf_ema_period=50,
@@ -141,7 +144,11 @@ class FakeClient:
         ]
 
     def open_algo_orders(self, symbol):
-        return []
+        return [
+            {"algoId": o["orderId"], "clientOrderId": o["newClientOrderId"], "type": o["type"],
+             "closePosition": o.get("closePosition", "false")}
+            for o in self.protective
+        ]
 
     def set_margin_type_isolated(self, symbol):
         self.margin_calls.append(symbol)
@@ -164,7 +171,7 @@ class FakeClient:
         self._order_id += 1
         self.protective.append({
             "type": order_type, "newClientOrderId": cid, "side": side, "stopPrice": stop_price,
-            "closePosition": "true",
+            "closePosition": "true", "orderId": self._order_id,
         })
         self.orders.append({
             "kind": kind, "symbol": symbol, "side": side, "type": order_type,
@@ -190,6 +197,9 @@ class FakeClient:
 
     def cancel_all_orders(self, symbol):
         self.protective = []
+
+    def cancel_algo_order(self, symbol, algo_id):
+        self.protective = [o for o in self.protective if o.get("orderId") != algo_id]
 
     def close_position_market(self, symbol, side, quantity, new_client_order_id):
         self._order_id += 1

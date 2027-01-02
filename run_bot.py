@@ -59,6 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--universe-backtest", action="store_true",
                     help="account-level backtest over the 38-pair universe (shared 1000 USDT)")
     bt.add_argument("--limit-pairs", type=int, default=None, help="limit universe to first N pairs")
+    bt.add_argument("--trail-stop", action="store_true",
+                    help="universe backtest: use the trailing-stop variant (trigger 0.3R, trail 1.0 ATR)")
     return parser
 
 
@@ -93,8 +95,14 @@ def run_universe_backtest_mode(args) -> int:
         fill_pad_atr=0.0, limit_offset_atr=0.5, min_stop_pct=7.0,
         block_entry_hours=(0, 20),
     )
+    trail = bool(getattr(args, "trail_stop", False))
+    if trail:
+        R4_BASE = dict(R4_BASE, manage="trail", trigger_r=0.3, trail_atr=1.0)
+        vid = "high_win_rate_ensemble_trail"
+    else:
+        vid = "high_win_rate_ensemble"
     variant = Variant(
-        "high_win_rate_ensemble", "high_win_rate_ensemble", tf, signal_key,
+        vid, vid, tf, signal_key,
         2.0, **R4_BASE,
     )
 
@@ -108,7 +116,7 @@ def run_universe_backtest_mode(args) -> int:
     max_risk = float(getattr(cfg, "max_open_risk_pct", 0.0) or 10.0)
 
     t0 = time.time()
-    print(f"Universe backtest: tf={tf} signal={signal_key} max_open={max_pos} "
+    print(f"Universe backtest: tf={tf} signal={signal_key} variant={vid} max_open={max_pos} "
           f"max_open_risk_pct={max_risk} limit_pairs={limit_pairs or 'all'}")
     pairs, dropped, med_atr, gaps = prepare_timeframe(tf, [signal_key], limit_pairs=limit_pairs)
     print(f"Prepared {len(pairs)} pairs ({time.time()-t0:.1f}s). Dropped: {dropped}")
@@ -127,7 +135,7 @@ def run_universe_backtest_mode(args) -> int:
 
     combined = combine_oos(runs, 1000.0)
     print()
-    print("ACCOUNT-LEVEL RESULT (high_win_rate_ensemble, 2024-2026 OOS):")
+    print(f"ACCOUNT-LEVEL RESULT ({vid}, 2024-2026 OOS):")
     print(f"  monthly return : {combined['monthly_pct']:+.3f}%")
     print(f"  max drawdown   : {combined['max_drawdown_pct']:.2f}%")
     print(f"  worst month    : {combined['worst_month_pct']:+.2f}%")

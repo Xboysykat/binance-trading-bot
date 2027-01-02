@@ -57,7 +57,7 @@ SIGNAL_KEYS = (
     "pa50_daily200_slope", "bb_touch_daily200", "don20_pb_daily200",
     "ib2_daily200", "ens_all",
     "combo_20_50", "combo_20_50_don", "combo_20_50_ib",
-    "en1", "en1_a20", "en1_a30", "en1_ib3",
+    "en1", "en1_a20", "en1_a30", "en1_ib3", "en1_a35",
 )
 
 # Maker / taker fee rates for the fee-wall study (round 3):
@@ -720,7 +720,7 @@ def build_signals(
             "pa20_daily200_limit", "pa20_daily200_regime", "pa20_daily200_slope",
             "pa50_daily200_slope", "bb_touch_daily200", "don20_pb_daily200",
             "ib2_daily200", "ens_all", "combo_20_50", "combo_20_50_don",
-            "combo_20_50_ib", "en1", "en1_a20", "en1_a30", "en1_ib3",
+            "combo_20_50_ib", "en1", "en1_a20", "en1_a30", "en1_ib3", "en1_a35",
         )
     )
     dtrend = daily_trend_array(times, closes, tf_ms, 200) if need_daily else None
@@ -1090,6 +1090,7 @@ def build_signals(
         "en1_a20": (20, 2),
         "en1_a30": (30, 2),
         "en1_ib3": (25, 3),
+        "en1_a35": (35, 2),
     }
     for key, (adx_floor, ib_bars) in en1_specs.items():
         if key not in keys:
@@ -1126,6 +1127,7 @@ class Variant:
     take_mult: float = 2.0     # reward distance in R (1:2 default; study curve 0.5..3.0)
     entry_mode: str = "market"  # "market" | "limit" (resting limit at the pullback level)
     partial_at: float = 0.0    # >0: close half at this many R, rest to the take/stop
+    trigger_r: float = 1.0      # R at which stop management (be/trail) activates
     maker_fees: bool = False   # limit entry + limit take pay 0.02% (maker); stop pays 0.05%
     limit_level: str = "ema20"  # "ema20" (pullback) | "don20" (broken Donchian level)
     fill_pad_atr: float = 0.0   # strict fill: price must trade this many ATR past the limit level
@@ -1183,7 +1185,7 @@ def build_pair_data(
         timeframe, times, highs, lows, closes, tf_ms, offset, n_rel, signal_keys, volumes=volumes
     )
     extra: Dict[str, array] = {}
-    if "pa20_daily200_limit" in signal_keys or "pa20_daily200_slope" in signal_keys or "ens_all" in signal_keys or "combo_20_50" in signal_keys or "combo_20_50_don" in signal_keys or "combo_20_50_ib" in signal_keys or "en1" in signal_keys or "en1_a20" in signal_keys or "en1_a30" in signal_keys or "en1_ib3" in signal_keys:
+    if "pa20_daily200_limit" in signal_keys or "pa20_daily200_slope" in signal_keys or "ens_all" in signal_keys or "combo_20_50" in signal_keys or "combo_20_50_don" in signal_keys or "combo_20_50_ib" in signal_keys or "en1" in signal_keys or "en1_a20" in signal_keys or "en1_a30" in signal_keys or "en1_ib3" in signal_keys or "en1_a35" in signal_keys:
         extra["ema20"] = ema_array(closes, 20)
     if "pa50_daily200_slope" in signal_keys or "ens_all" in signal_keys or "combo_20_50" in signal_keys or "combo_20_50_don" in signal_keys or "combo_20_50_ib" in signal_keys:
         extra["ema50"] = ema_array(closes, 50)
@@ -1366,6 +1368,11 @@ def simulate_portfolio(
     fee_rate: float = 0.0005,
     max_positions: int = 5,
     max_open_risk_pct: float = 0.0,
+    equity_stop_pct: float = 0.0,
+    monthly_stop_pct: float = 0.0,
+    weekly_stop_pct: float = 0.0,
+    loss_streak_halve_after: int = 0,
+    drawdown_risk_scale: bool = False,
 ) -> PortfolioRun:
     """Simulate one variant on one period for the whole portfolio on one account."""
     npairs = len(pairs)
@@ -1400,6 +1407,11 @@ def simulate_portfolio(
     used_risk = 0.0
     peak_open_positions = 0
     peak_open_risk_pct = 0.0
+    equity_stop_armed = True
+    equity_cooldown_until = None
+    month_start_balance = float(start_balance)
+    week_start_balance = float(start_balance)
+    week_index = 0
     balance = float(start_balance)
     start_bal = float(start_balance)
     peak = balance
@@ -1429,12 +1441,49 @@ def simulate_portfolio(
             monthly.append((bounds[bptr - 1][1], balance))
             bptr += 1
 
+        # ---- account-level equity stop (research): one 4h candle pause on a new drawdown episode ----
+        if equity_stop_pct > 0.0 and peak > 0.0:
+            dd_now = (peak - balance) / peak * 100.0
+            if dd_now < equity_stop_pct:
+                equity_stop_armed = True
+            if equity_cooldown_until is not None and r >= equity_cooldown_until:
+                equity_cooldown_until = None
+            if equity_stop_armed and dd_now >= equity_stop_pct:
+                equity_stop_armed = False
+                equity_cooldown_until = r + 1
+        # month/week boundaries for portfolio-level guards
+        if bptr > 1 and bptr-1 < len(bounds) and r == bounds[bptr-1][0]:
+            month_start_balance = balance
+        # weekly boundary every 42 bars (7 days at 4h)
+        wi = (r - S) // 42
+        if wi != week_index:
+            week_index = wi
+            week_start_balance = balance
+
+        skip_entries_this_bar = (
+            equity_stop_pct > 0.0 and equity_cooldown_until is not None and r < equity_cooldown_until
+        )
+        # monthly stop
+        if monthly_stop_pct > 0.0 and month_start_balance > 0.0:
+            dd_m = (month_start_balance - balance) / month_start_balance * 100.0
+            if dd_m >= monthly_stop_pct:
+                skip_entries_this_bar = True
+        # weekly stop
+        if weekly_stop_pct > 0.0 and week_start_balance > 0.0:
+            dd_w = (week_start_balance - balance) / week_start_balance * 100.0
+            if dd_w >= weekly_stop_pct:
+                skip_entries_this_bar = True
+
+
         # ---- entries at the open of bar r (signals from bar r-1) ----
         while ptr < n_events:
             code = events[ptr]
             if code // stride != r:
                 break
             ptr += 1
+            if skip_entries_this_bar:
+                skipped += 1
+                continue
             rem = code - r * stride
             pi = rem >> 1
             direction = "SHORT" if (rem & 1) else "LONG"
@@ -1521,9 +1570,20 @@ def simulate_portfolio(
             if avail <= 0.0:
                 skipped += 1
                 continue
+            risk_pct_eff = float(risk_pct)
+            if loss_streak_halve_after > 0 and cur_streak >= loss_streak_halve_after:
+                risk_pct_eff *= 0.5
+            if drawdown_risk_scale and peak > 0.0:
+                dd_now = (peak - balance) / peak * 100.0
+                scale = max(0.5, 1.0 - dd_now / 20.0)
+                risk_pct_eff *= scale
+            if risk_pct_eff > HARD_MAX_RISK_PCT:
+                risk_pct_eff = HARD_MAX_RISK_PCT
+            if risk_pct_eff <= 0:
+                risk_pct_eff = 0.1
             size = calculate_position_size(
                 balance=balance,
-                risk_pct=risk_pct,
+                risk_pct=risk_pct_eff,
                 entry_price=st.entry_price,
                 stop_price=st.stop_price,
                 leverage=lev,
@@ -1537,7 +1597,8 @@ def simulate_portfolio(
                 skipped += 1
                 continue
             risk_dist = st.stop_distance
-            trigger = st.entry_price + risk_dist if direction == "LONG" else st.entry_price - risk_dist
+            trigger = (st.entry_price + variant.trigger_r * risk_dist if direction == "LONG"
+                       else st.entry_price - variant.trigger_r * risk_dist)
             if max_open_risk_pct > 0.0:
                 if (used_risk + size.risk_at_stop) / balance * 100.0 > max_open_risk_pct + 1e-9:
                     skipped += 1

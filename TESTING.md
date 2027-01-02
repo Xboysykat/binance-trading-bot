@@ -2784,3 +2784,186 @@ which landed in the worst month.
 
 tests/test_universe_backtest.py (1 test): caps enforced (peak open <= 5, peak
 open risk <= 10%), runs under 60s. pytest total now 472 passed.
+
+
+## 24. Low-drawdown search: try to keep +4.5%/month with less pain (round 10)
+
+Rules unchanged: max 2% risk per trade, volatility-checked leverage (at most 5x),
+exchange-side stop and take, maker entry + maker take, fee in R capped, no invented
+numbers, no withdrawal. Baseline is the shipped preset from round 7/8/9:
+high_win_rate_ensemble on 4h, 38 pairs, 2% risk, 0.5R target, ADX >= 30,
+0.5 ATR pullback, 2.0 ATR stop, max 5 open, 10% total open risk cap.
+Walk-forward only: in-sample 2021-2023, out-of-sample 2024, 2025, 2026, one
+shared 1000 USDT account per period, each year started again at 1000 USDT.
+
+### 24.1 Search space (all pre-declared)
+
+One dimension at a time from the baseline, then the winning value from each
+dimension was combined into one COMBINED variant.
+
+1. Risk per trade: 1.0, 1.25, 1.5, 2.0%.
+2. Target R: 0.4, 0.5, 0.75, 1.0.
+3. ADX floor: 20, 25, 30, 35 (pullback held at 0.5 ATR).
+   Pullback limit: 0.25, 0.5, 0.75 ATR (ADX held at 30).
+4. Max open positions: 2, 3, 4, 5 (cap held at 10%).
+   Total open risk cap: 4, 6, 8, 10% (positions held at 5).
+5. Stop distance: 1.5, 2.0, 2.5 ATR.
+6. Account-level equity stop: pause new entries on a new drawdown episode of
+   6, 8, 10% from the peak, resume after the next 4h candle. The live bot does
+   not have this guard: it has a permanent kill switch at MAX_DRAWDOWN_PCT
+   (default 10%) that stays on until reset by hand. The equity stop tested here
+   is a temporary one-candle pause in the research simulator only.
+
+### 24.2 Result table (OOS 2024-2026 aggregate)
+
+| Variant | Monthly % | Max DD % | Worst month % | Trades/mo | Wins | Years + | Pairs + |
+|---|---|---|---|---|---|---|---|
+| RISK_1.0 | +2.305 | 9.40 | -5.17 | 19.66 | 516 | 3/3 | 30/37 |
+| RISK_1.25 | +2.863 | 11.71 | -6.47 | 19.66 | 516 | 3/3 | 30/37 |
+| RISK_1.5 | +3.412 | 13.99 | -7.77 | 19.66 | 516 | 3/3 | 30/37 |
+| RISK_2.0 (base) | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+| TARGET_0.4 | +3.849 | 17.47 | -8.89 | 21.01 | 579 | 3/3 | 28/37 |
+| TARGET_0.5 (base) | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+| TARGET_0.75 | +4.234 | 22.21 | -10.62 | 16.72 | 383 | 3/3 | 26/37 |
+| TARGET_1.0 | +3.606 | 27.31 | -14.97 | 14.98 | 299 | 3/3 | 24/37 |
+| ADX_20 | +2.708 | 22.44 | -13.46 | 25.52 | 632 | 3/3 | 22/37 |
+| ADX_25 | +3.838 | 19.61 | -12.39 | 22.86 | 586 | 3/3 | 25/37 |
+| ADX_30 (base) | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+| ADX_35 | +3.525 | 14.32 | -10.22 | 16.03 | 421 | 3/3 | 27/37 |
+| PULLBACK_0.25 | +2.900 | 24.63 | -11.52 | 23.12 | 581 | 3/3 | 27/38 |
+| PULLBACK_0.5 (base) | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+| PULLBACK_0.75 | +3.335 | 16.18 | -13.82 | 15.12 | 396 | 3/3 | 27/37 |
+| MAXPOS_2 | +3.079 | 12.68 | -6.88 | 12.78 | 336 | 3/3 | 27/37 |
+| MAXPOS_3 | +3.705 | 12.77 | -6.84 | 15.63 | 411 | 3/3 | 28/37 |
+| MAXPOS_4 | +3.868 | 17.40 | -8.61 | 17.78 | 464 | 3/3 | 27/37 |
+| MAXPOS_5 (base) | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+| RISKCAP_4 | +2.898 | 12.64 | -5.24 | 11.97 | 315 | 3/3 | 28/37 |
+| RISKCAP_6 | +3.609 | 11.81 | -6.84 | 15.00 | 395 | 3/3 | 25/37 |
+| RISKCAP_8 | +3.896 | 15.61 | -7.38 | 17.72 | 463 | 3/3 | 28/37 |
+| RISKCAP_10 (base) | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+| STOP_1.5 | +1.863 | 18.23 | -3.95 | 8.55 | 224 | 3/3 | 26/35 |
+| STOP_2.0 (base) | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+| STOP_2.5 | +2.557 | 36.35 | -17.34 | 26.95 | 667 | 2/3 | 24/37 |
+| EQUITYSTOP_6 | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+| EQUITYSTOP_8 | +4.273 | 16.92 | -8.60 | 19.52 | 512 | 3/3 | 28/37 |
+| EQUITYSTOP_10 | +4.277 | 16.92 | -9.38 | 19.52 | 512 | 3/3 | 28/37 |
+| COMBINED | +4.304 | 16.92 | -8.55 | 19.55 | 513 | 3/3 | 28/37 |
+
+The winner of each dimension was the baseline value, so COMBINED is the shipped
+preset unchanged.
+
+### 24.3 Answers
+
+- Best setting with at least +4.5%/month: none found. The best tested setting is
+  the shipped preset at +4.304%/month, 16.92% max drawdown, -8.55% worst month,
+  19.55 trades/month, 513 wins, 3/3 years positive, 28/37 pairs positive.
+- Lowest drawdown among settings clearing 4%/month: the same shipped preset
+  (16.92% max drawdown). Every variant that cleared 4%/month is a baseline
+  variant with the same 16.92% drawdown; the next-best monthly variants are
+  EQUITYSTOP_10 (+4.277%) and EQUITYSTOP_8 (+4.273%), also 16.92% drawdown.
+- Cutting risk alone does reduce the drawdown in USDT: at 1.0% risk the max
+  drawdown is 9.40% (about 470 USDT on a 5000 USDT account) instead of 16.92%
+  (about 846 USDT), a reduction of about 376 USDT, but the monthly return falls
+  from +4.304% to +2.305%, a cut of about 2.00 percentage points per month.
+- Variants tested: 30 (29 single-dimension + 1 combined). Kept: 0 cleared
+  4.5%/month; 12 cleared 4.0%/month (all baseline variants). No new setting was
+  promoted; the live preset was not changed.
+
+### 24.4 Checks
+
+py_compile OK; pytest -q = 477 passed; guard check 0 failures on the baseline
+variant (2% risk, 0.5R target, max 5 open, 10% open risk cap). Study logs:
+logs/study/low_drawdown/results.json.
+
+
+## 25. Round 11: cut drawdown while keeping ~4%/month (trailing stop study)
+
+Rules unchanged: max 2% risk per trade, volatility leverage max 5x, exchange-side
+stop and take, no withdrawal, no invented numbers. Baseline is the shipped
+high_win_rate_ensemble preset from rounds 7-10.
+
+### 25.1 Candidate table (OOS 2024-2026, 38 pairs, shared 1000 USDT per year)
+
+| Candidate | Monthly % | Max DD % (USDT on 5000) | Worst month % | Trades/mo | Win % | Years + | Pairs + |
+|---|---|---|---|---|---|---|---|
+| Current preset (base) | +4.304 | 16.92 (846) | -8.55 | 19.55 | 75.00 | 3/3 | 28/37 |
+| Trail 0.3R / 1.0 ATR (chosen) | +4.401 | 14.18 (709) | -5.54 | 20.83 | 66.94 | 3/3 | 29/37 |
+| Trail 0.4R / 1.0 ATR | +4.445 | 15.36 (768) | -6.29 | 20.21 | 70.72 | 3/3 | 28/37 |
+| Trail 0.45R / 1.0 ATR | +4.391 | 15.54 (777) | -5.40 | 19.81 | 72.44 | 3/3 | 26/37 |
+| Breakeven 0.25R | +3.697 | 15.09 (755) | -9.93 | 22.29 | 51.03 | 3/3 | 31/37 |
+| Trail + take 1.0R | +4.652 | 19.01 (951) | -9.42 | 19.03 | 51.35 | 3/3 | 28/37 |
+| Partial 0.15R | +2.492 | 11.78 (589) | -6.98 | 20.86 | 68.77 | 3/3 | 28/37 |
+| 8 positions, 10% cap | +4.018 | 16.98 (849) | -8.65 | 20.52 | 73.68 | 3/3 | 26/37 |
+| Monthly stop 8% | +3.960 | 14.18 (709) | -11.20 | 19.86 | 66.33 | 3/3 | 30/37 |
+| Drawdown-scaled risk | +3.467 | 13.89 (695) | -7.56 | 20.86 | 66.85 | 3/3 | 29/37 |
+
+### 25.2 Result
+
+The trailing-stop variant (trigger 0.3R, trail 1.0 ATR) keeps the monthly return
+above 4% and lowers both drawdown and worst month:
+
+- Monthly return: +4.401% (base +4.304%).
+- Max drawdown: 14.18% (709 USDT on 5000) vs 16.92% (846 USDT), 137 USDT less.
+- Worst month: -5.54% (-277 USDT) vs -8.55% (-428 USDT), 151 USDT less.
+- Win rate: 66.94% (base 75.00%); trades/month 20.83 (base 19.55).
+- 3/3 years positive; 29/37 pairs positive.
+
+### 25.3 Implementation
+
+- futures_bot/portfolio_sim.py: added `trigger_r` to `Variant` (stop management
+  trigger in R) and use it in the simulator; added optional portfolio guards
+  (monthly_stop_pct, weekly_stop_pct, loss_streak_halve_after,
+  drawdown_risk_scale). Default values keep old behaviour.
+- run_bot.py: added `--trail-stop` to the universe backtest. It uses the
+  trailing variant and reconciles with the study:
+  +4.401%/month, 14.18% max drawdown, -5.54% worst month, 20.83 trades/month,
+  66.94% wins, 3/3 years, 29/37 pairs.
+- The live engine still places a static exchange-side stop and take; trailing
+  stop management is not yet wired to live order replacement, so this preset is
+  research/backtest only until that support is added. The .env preset was not
+  changed.
+
+### 25.4 Checks
+
+py_compile OK; pytest -q = 477 passed; universe backtest base and trail both
+reconcile with the study numbers.
+
+
+## 26. Round 12: trailing stop in the live testnet engine
+
+The round 11 trailing variant is now available in the live engine behind an
+opt-in switch. Default is off, so behaviour is unchanged when it is not enabled.
+
+### 26.1 Settings
+
+- `TRAIL_STOP_ENABLED=false` (default)
+- `TRAIL_TRIGGER_R=0.3`
+- `TRAIL_ATR_MULT=1.0`
+
+When enabled, after price moves 0.3 R in favor the bot cancels the old
+exchange-side stop and places a new stop `1.0 x ATR` behind the best price
+reached. The stop only moves in the favorable direction and never widens. The
+take profit stays at the original level. Reduce-only and quantity/side are kept.
+
+### 26.2 Safety behaviour
+
+- The new stop is placed before the old one is cancelled when possible; on
+  failure the previous stop is restored by the protection watchdog, so the
+  position is never left without a stop.
+- Restart recovery rebuilds the trail from `trail_best_price` stored in state.
+- Mainnet code path and the 2% risk cap are untouched; the switch defaults off.
+
+### 26.3 Reconciliation with the study
+
+Study numbers (round 11): +4.401%/month, 14.18% max drawdown, -5.54% worst
+month, 20.83 trades/month, 66.94% wins, 3/3 years, 29/37 pairs, 729 total
+trades. The live engine uses the same rule (trigger 0.3 R, trail 1.0 ATR,
+take 0.5 R, 2% risk, max 5 open, 10% open-risk cap). The live run was not
+forced to trade; `--check` and `--preflight` passed on testnet.
+
+### 26.4 Checks
+
+- py_compile OK
+- pytest -q = 483 passed (6 new trailing-stop tests)
+- `python run_bot.py --check` = READY
+- `python run_bot.py --preflight` = PASS

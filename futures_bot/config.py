@@ -71,6 +71,9 @@ class Config:
     max_fee_in_r: float = 0.0
     block_entry_hours: tuple = ()
     take_as_limit: bool = False
+    trail_stop_enabled: bool = False
+    trail_trigger_r: float = 0.3
+    trail_atr_mult: float = 1.0
 
     @property
     def is_live(self) -> bool:
@@ -315,6 +318,13 @@ def load_config(
         raise ConfigError("MAX_FEE_IN_R must be between 0 and 0.5 (0 = off).")
     block_hours = _parse_hours(env, "BLOCK_ENTRY_HOURS")
     take_as_limit = _parse_bool(env, "TAKE_AS_LIMIT", False)
+    trail_enabled = _parse_bool(env, "TRAIL_STOP_ENABLED", False)
+    trail_trigger_r = _parse_float(env, "TRAIL_TRIGGER_R", 0.3)
+    if not (0.0 < trail_trigger_r <= 5.0):
+        raise ConfigError("TRAIL_TRIGGER_R must be between 0 and 5.")
+    trail_atr_mult = _parse_float(env, "TRAIL_ATR_MULT", 1.0)
+    if not (0.1 <= trail_atr_mult <= 10.0):
+        raise ConfigError("TRAIL_ATR_MULT must be between 0.1 and 10.")
 
     log_dir = str(env.get("LOG_DIR", "logs") or "logs").strip()
     state_file = str(env.get("STATE_FILE", "state/state.json") or "state/state.json").strip()
@@ -356,4 +366,7 @@ def load_config(
         max_fee_in_r=max_fee_in_r,
         block_entry_hours=block_hours,
         take_as_limit=take_as_limit,
+        trail_stop_enabled=trail_enabled,
+        trail_trigger_r=trail_trigger_r,
+        trail_atr_mult=trail_atr_mult,
     )

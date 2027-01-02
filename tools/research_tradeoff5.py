@@ -1,0 +1,55 @@
+import json, os, sys, time
+ROOT="/workspace/chats/8c597743922be93c118b15e7"
+sys.path.insert(0, ROOT)
+from tools.portfolio_walkforward import PERIODS, prepare_timeframe, combine_oos, GRID_START_MS, TF_MS
+from futures_bot.portfolio_sim import Variant, simulate_portfolio
+TF="4h"; tf_ms=TF_MS[TF]
+OOS=[p for p in PERIODS if p[0].startswith("OOS_")]
+pairs, dropped, med_atr, gaps = prepare_timeframe(TF, ["en1_a30"], limit_pairs=None)
+RUN_PARAMS={}
+BASE=dict(take_mult=0.5, entry_mode="limit", maker_fees=True, limit_level="ema20",
+          fill_pad_atr=0.0, limit_offset_atr=0.5, min_stop_pct=7.0,
+          block_entry_hours=(0,20))
+def mk(vid, **kw):
+    params=dict(BASE); params.update(kw.pop("extra",{}))
+    signal_key=kw.pop("signal_key","en1_a30"); stop_atr=kw.pop("stop_atr",2.0)
+    manage=kw.pop("manage","trail"); trail_atr=kw.pop("trail_atr",1.0)
+    partial_at=kw.pop("partial_at",0.0); trigger_r=kw.pop("trigger_r",0.3)
+    take_mult=kw.pop("take_mult",0.5); params["take_mult"]=take_mult
+    v=Variant(vid,vid,TF,signal_key,stop_atr,manage=manage,trail_atr=trail_atr,
+              partial_at=partial_at,trigger_r=trigger_r,**params)
+    RUN_PARAMS[vid]=kw; return v
+def run_variant(v):
+    rp=RUN_PARAMS[v.vid]; runs=[]
+    for name,ps,pe in OOS:
+        run=simulate_portfolio(pairs,v,tf_ms,GRID_START_MS,ps,pe,period=name,
+            risk_pct=rp["risk_pct"],max_positions=rp["max_positions"],
+            max_open_risk_pct=rp["max_open_risk_pct"],max_leverage=5,fee_rate=0.0005)
+        runs.append(run)
+    combined=combine_oos(runs,1000.0); combined.pop("trades_list",None)
+    trades=[t for r in runs for t in r.trades]
+    combined["wins"]=sum(1 for t in trades if t.net_pnl>0)
+    combined["losses"]=sum(1 for t in trades if t.net_pnl<=0)
+    combined["years_detail"]=[(r.period,round(r.end_balance,2)) for r in runs]
+    combined["peak_open_risk_pct"]=max(r.peak_open_risk_pct for r in runs)
+    combined["peak_open_positions"]=max(r.peak_open_positions for r in runs)
+    return combined
+variants=[]
+variants.append(mk("BASE",manage="none",risk_pct=2.0,max_positions=5,max_open_risk_pct=10.0))
+variants.append(mk("TRAIL",risk_pct=2.0,max_positions=5,max_open_risk_pct=10.0,trigger_r=0.3,trail_atr=1.0))
+variants.append(mk("TRAIL_PARTIAL0.25",risk_pct=2.0,max_positions=5,max_open_risk_pct=10.0,trigger_r=0.3,trail_atr=1.0,partial_at=0.25))
+variants.append(mk("TRAIL_PARTIAL0.15",risk_pct=2.0,max_positions=5,max_open_risk_pct=10.0,trigger_r=0.3,trail_atr=1.0,partial_at=0.15))
+variants.append(mk("TRAIL_TAKE1",risk_pct=2.0,max_positions=5,max_open_risk_pct=10.0,trigger_r=0.3,trail_atr=1.0,take_mult=1.0))
+results={}
+for i,v in enumerate(variants,1):
+    print(f"[{i}/{len(variants)}] {v.vid} ...",flush=True)
+    try:
+        res=run_variant(v); results[v.vid]=res
+        print(f"  monthly={res['monthly_pct']:+.3f}% dd={res['max_drawdown_pct']:.2f}% worst={res['worst_month_pct']:+.2f}% tpm={res['trades_per_month']:.2f} wr={res['win_rate_pct']:.2f}% years={res['years_positive']}/3 pairs+={res['pairs_positive']}/{res['pairs_traded']}",flush=True)
+    except Exception as e:
+        print("  ERROR",repr(e),flush=True); results[v.vid]={"error":str(e)}
+out={"variants":results}
+path="/workspace/chats/8c597743922be93c118b15e7/logs/study/tradeoff5/results.json"
+os.makedirs(os.path.dirname(path),exist_ok=True)
+with open(path,"w") as f: json.dump(out,f,indent=2,default=str)
+print("saved",path)

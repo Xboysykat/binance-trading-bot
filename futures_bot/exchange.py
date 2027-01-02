@@ -253,6 +253,17 @@ class BinanceFuturesClient:
             # Some accounts return -2011 when there is nothing to cancel; ignore.
             pass
 
+    def cancel_algo_order(self, symbol: str, algo_id) -> None:
+        """Cancel one conditional (algo) order by its algo id."""
+        if algo_id is None:
+            return
+        try:
+            self._request("DELETE", "/fapi/v1/algoOrder", {"symbol": symbol, "algoId": algo_id}, signed=True)
+        except BinanceAPIError as exc:
+            # -2011: unknown order; treat as already gone.
+            if getattr(exc, "code", None) not in (-2011, -4046):
+                raise
+
     def income(self, start_time: int, limit: int = 1000) -> List[dict]:
         data = self._request(
             "GET", "/fapi/v1/income", {"startTime": int(start_time), "limit": int(limit)}, signed=True

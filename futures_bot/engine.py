@@ -429,6 +429,9 @@ class TradingEngine:
                             "take_fee_rate": (maker_rate if take_as_limit else taker_rate),
                             "stop_fee_rate": taker_rate,
                             "risk_at_stop_usdt": round(abs(pos) * abs(entry_price - stop_price), 4),
+                            "atr": 0.0,
+                            "stop_distance": abs(entry_price - stop_price),
+                            "trail_best_price": entry_price,
                         }
                         self._save()
                         self.log.warning(
@@ -550,6 +553,7 @@ class TradingEngine:
         closed_trades = self._track_open_trades()
         pending_fills = self._track_pending_entries(allow_fallback=guard.allowed)
         self._check_open_protection()
+        self._trail_open_positions()
         if closed_trades or pending_fills:
             # A closed or newly opened trade can change the loss streak, the balance or
             # today's PnL. Check the guards again before any new trade is allowed.
@@ -586,6 +590,136 @@ class TradingEngine:
                 self.log.error("[%s] error: %s: %s", symbol, type(exc).__name__, exc)
 
         self._save()
+    # ------------------------------------------------------------------ trailing stop management
+
+    def _trail_open_positions(self) -> None:
+        """Move the exchange-side stop in the favorable direction only.
+
+        The trailing stop is opt-in (TRAIL_STOP_ENABLED). When the price has moved
+        TRAIL_TRIGGER_R R in favor, the stop is moved TRAIL_ATR_MULT x ATR behind
+        the best price seen. The stop never widens. If a replacement fails, the
+        existing stop is restored by the protection watchdog.
+        """
+        if not bool(getattr(self.cfg, "trail_stop_enabled", False)):
+            return
+        trigger_r = float(getattr(self.cfg, "trail_trigger_r", 0.3) or 0.3)
+        trail_mult = float(getattr(self.cfg, "trail_atr_mult", 1.0) or 1.0)
+        from futures_bot.indicators import atr as atr_fn
+
+        for symbol in self.cfg.symbols:
+            try:
+                pos = self.client.position_amt(symbol)
+            except (BinanceAPIError, BinanceRequestUnknown) as exc:
+                self.log.warning("[TRAIL] %s: could not read position: %s", symbol, exc)
+                continue
+            if abs(pos) == 0:
+                continue
+            trade = self.state.open_trades.get(symbol)
+            if not isinstance(trade, dict):
+                continue
+            direction = "LONG" if pos > 0 else "SHORT"
+            if trade.get("direction") != direction:
+                continue
+            rules = self.rules.get(symbol) or self.client.symbol_rules(symbol)
+            self.rules[symbol] = rules
+            try:
+                entry = float(trade.get("entry_price") or 0.0)
+                current_stop = float(trade.get("stop_price") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if entry <= 0.0 or current_stop <= 0.0:
+                continue
+            stop_distance = float(trade.get("stop_distance") or abs(entry - current_stop))
+            if stop_distance <= 0.0:
+                stop_distance = abs(entry - current_stop)
+            if stop_distance <= 0.0:
+                continue
+
+            atr = float(trade.get("atr") or 0.0)
+            if atr <= 0.0:
+                try:
+                    needed = max(int(self.cfg.atr_period) + 5, 30)
+                    candles = self.client.klines(symbol, self.cfg.timeframe, limit=needed)
+                    closed = [c for c in candles if c.closed]
+                    if len(closed) >= int(self.cfg.atr_period) + 1:
+                        highs = [float(c.high) for c in closed]
+                        lows = [float(c.low) for c in closed]
+                        closes = [float(c.close) for c in closed]
+                        vals = atr_fn(highs, lows, closes, int(self.cfg.atr_period))
+                        atr = float(vals[-1] or 0.0)
+                except Exception as exc:
+                    self.log.warning("[TRAIL] %s: could not read ATR: %s", symbol, exc)
+            if atr <= 0.0:
+                atr = stop_distance / float(self.cfg.stop_atr_multiplier or 2.0)
+            trade["atr"] = atr
+            trade["stop_distance"] = stop_distance
+
+            try:
+                mark = self.client.mark_price(symbol)
+            except Exception as exc:
+                self.log.warning("[TRAIL] %s: could not read mark price: %s", symbol, exc)
+                continue
+
+            best = float(trade.get("trail_best_price") or entry)
+            if direction == "LONG":
+                if mark > best:
+                    best = mark
+                trade["trail_best_price"] = best
+                profit_r = (best - entry) / stop_distance
+                if profit_r < trigger_r:
+                    continue
+                candidate = best - trail_mult * atr
+                if candidate <= current_stop + float(rules.tick_size):
+                    continue
+            else:
+                if mark < best:
+                    best = mark
+                trade["trail_best_price"] = best
+                profit_r = (entry - best) / stop_distance
+                if profit_r < trigger_r:
+                    continue
+                candidate = best + trail_mult * atr
+                if candidate >= current_stop - float(rules.tick_size):
+                    continue
+
+            new_stop_price = float(format_price(candidate, rules.tick_size))
+            # Never move the stop against the position.
+            if direction == "LONG" and new_stop_price <= current_stop:
+                continue
+            if direction == "SHORT" and new_stop_price >= current_stop:
+                continue
+
+            exit_side = "SELL" if direction == "LONG" else "BUY"
+            old_algo_id = trade.get("sl_order_id")
+            try:
+                self.client.cancel_algo_order(symbol, old_algo_id)
+            except Exception as exc:
+                self.log.warning("[TRAIL] %s: could not cancel old stop %s: %s", symbol, old_algo_id, exc)
+                # Leave the old stop in place rather than risk a gap.
+                continue
+
+            new_cid = self._new_client_id("fbt")
+            try:
+                new_order = self.client.place_stop_market(
+                    symbol, exit_side, format_price(new_stop_price, rules.tick_size), new_cid
+                )
+            except (BinanceAPIError, BinanceRequestUnknown) as exc:
+                self.log.error(
+                    "[TRAIL] %s: new stop placement failed (%s). Restoring protection at the previous stop.", symbol, exc
+                )
+                self._check_open_protection()
+                self._save()
+                continue
+
+            new_algo_id = (new_order or {}).get("algoId") or (new_order or {}).get("orderId")
+            trade["stop_price"] = new_stop_price
+            trade["sl_order_id"] = new_algo_id
+            self._save()
+            self.log.info(
+                "[TRAIL] %s %s: stop moved from %.4f to %.4f (best price %.4f, trigger %.2fR, trail %.2f ATR).",
+                symbol, direction, current_stop, new_stop_price, best, trigger_r, trail_mult,
+            )
+
     # ------------------------------------------------------------------ protection watchdog
 
     def _check_open_protection(self) -> None:
@@ -1088,6 +1222,9 @@ class TradingEngine:
             "expected_take_fee_usdt": round(expected_take_fee, 6),
             "expected_stop_fee_usdt": round(expected_stop_fee, 6),
             "risk_at_stop_usdt": round(actual_risk, 4),
+            "atr": float(vol.atr),
+            "stop_distance": float(st.stop_distance),
+            "trail_best_price": float(st.entry_price),
         }
         self.state.trades_today += 1
         self._save()
@@ -1354,6 +1491,9 @@ class TradingEngine:
             "expected_take_fee_usdt": round(expected_take_fee, 6),
             "expected_stop_fee_usdt": round(expected_stop_fee, 6),
             "risk_at_stop_usdt": round(actual_risk, 4),
+            "atr": float(atr),
+            "stop_distance": float(st.stop_distance),
+            "trail_best_price": float(st.entry_price),
         }
         self.state.trades_today += 1
         self._save()
