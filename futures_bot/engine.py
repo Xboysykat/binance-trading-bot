@@ -111,6 +111,29 @@ class TradingEngine:
         self.state.last_processed = dict(self._last_processed)
         self.store.save(self.state)
 
+    def _is_routine_post_only_reject(self, exc) -> bool:
+        """True for a post-only (maker) entry that the exchange refused because
+        it would have taken liquidity. Such a reject is a normal no-fill, not a
+        system error, and must never count toward the kill switch."""
+        from futures_bot.exchange import BinanceAPIError
+
+        if not isinstance(exc, BinanceAPIError):
+            return False
+        code = getattr(exc, "code", None)
+        if code == -5022:
+            return True
+        msg = str(exc).lower()
+        routine_markers = (
+            "5022",
+            "post only",
+            "post-only",
+            "as maker",
+            "could not be executed as maker",
+            "would take",
+            "take liquidity",
+        )
+        return any(marker in msg for marker in routine_markers)
+
     def _record_reject(self, reason: str) -> None:
         self.state.consecutive_rejects = int(getattr(self.state, "consecutive_rejects", 0) or 0) + 1
         self.state.last_reject_reason = str(reason)
@@ -139,6 +162,10 @@ class TradingEngine:
                 return result
             except (BinanceAPIError, BinanceRequestUnknown) as exc:
                 last_exc = exc
+                # A post-only (maker) reject is a routine no-fill: do not count
+                # it toward the kill switch and do not retry the same price.
+                if isinstance(exc, BinanceAPIError) and self._is_routine_post_only_reject(exc):
+                    raise
                 self._record_reject(f"{label}: {exc}")
                 if attempt < 3:
                     time.sleep(0.5)
@@ -1322,7 +1349,22 @@ class TradingEngine:
                 )
                 return
         except BinanceAPIError as exc:
-            self.log.warning("[%s] Post-only limit entry rejected: %s. No position and no fee.", symbol, exc)
+            if self._is_routine_post_only_reject(exc):
+                self.log.warning(
+                    "[%s] Post-only limit entry rejected (routine no-fill): %s. No position and no fee.",
+                    symbol, exc,
+                )
+            else:
+                self.log.warning("[%s] Post-only limit entry rejected: %s. No position and no fee.", symbol, exc)
+            # Drop any phantom pending entry that never reached the exchange and
+            # mark this bar as handled so the bot does not hammer the same signal.
+            pending_map = getattr(self.state, "pending_entries", None)
+            if isinstance(pending_map, dict):
+                pending_map.pop(symbol, None)
+            bar_open = last.open_time if last is not None else open_ms
+            if bar_open is not None:
+                self._last_processed[symbol] = bar_open
+            self._save()
             return
 
         status = str(order.get("status", "")).upper()
